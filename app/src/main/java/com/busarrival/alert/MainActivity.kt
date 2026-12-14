@@ -19,16 +19,25 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         val dest = findViewById<EditText>(R.id.destination)
         val mins = findViewById<EditText>(R.id.alertMinutes)
+        val key = findViewById<EditText>(R.id.googleApiKey)
         val status = findViewById<TextView>(R.id.status)
+        val prefs = getSharedPreferences("journey", MODE_PRIVATE)
+        key.setText(prefs.getString("googleApiKey", ""))
         findViewById<Button>(R.id.start).setOnClickListener {
+            val apiKey = key.text.toString().trim()
+            if (apiKey.isBlank()) {
+                status.text = "Add your Google Routes API key first."
+                return@setOnClickListener
+            }
+            prefs.edit().putString("googleApiKey", apiKey).apply()
             val permissions = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
             if (Build.VERSION.SDK_INT >= 33) permissions.add(Manifest.permission.POST_NOTIFICATIONS)
             val missing = permissions.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
             if (missing.isNotEmpty()) {
                 ActivityCompat.requestPermissions(this, missing.toTypedArray(), requestCode)
             } else {
-                launchTracking(dest.text.toString(), mins.text.toString().toIntOrNull() ?: 20)
-                status.text = "Tracking started. Keep the notification visible."
+                launchTracking(dest.text.toString(), mins.text.toString().toIntOrNull() ?: 20, apiKey)
+                status.text = "Google traffic-aware tracking started. Keep the notification visible."
             }
         }
         findViewById<Button>(R.id.stop).setOnClickListener {
@@ -43,13 +52,16 @@ class MainActivity : AppCompatActivity() {
              ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED)) {
             val dest = findViewById<EditText>(R.id.destination).text.toString()
             val mins = findViewById<EditText>(R.id.alertMinutes).text.toString().toIntOrNull() ?: 20
-            launchTracking(dest, mins)
+            val key = findViewById<EditText>(R.id.googleApiKey).text.toString().trim()
+            launchTracking(dest, mins, key)
         }
     }
-    private fun launchTracking(destination: String, minutes: Int) {
-        if (destination.isBlank() || minutes < 1) return
+    private fun launchTracking(destination: String, minutes: Int, apiKey: String) {
+        if (destination.isBlank() || minutes < 1 || apiKey.isBlank()) return
         val i = Intent(this, LocationTrackingService::class.java)
-            .putExtra("destination", destination).putExtra("alertMinutes", minutes)
+            .putExtra("destination", destination)
+            .putExtra("alertMinutes", minutes)
+            .putExtra("googleApiKey", apiKey)
         ContextCompat.startForegroundService(this, i)
     }
 }
