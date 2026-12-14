@@ -9,3 +9,6 @@ The app reads GPS and requests a generic driving-route duration from public OSRM
 
 ## Phone setup
 Install APK, grant location and notification permissions, confirm destination and threshold, tap START JOURNEY. On iQOO, set battery usage to Unrestricted if background tracking is stopped. Tap STOP TRACKING when finished.
+
+
+Build trigger: Android APK workflow is configured in `.github/workflows/build-apk.yml`.
