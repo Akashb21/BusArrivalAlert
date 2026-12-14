@@ -16,7 +16,7 @@ import com.google.android.gms.location.*
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
+import java.time.Instant
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
@@ -24,6 +24,7 @@ class LocationTrackingService : Service() {
     private lateinit var fused: FusedLocationProviderClient
     private val prefs by lazy { getSharedPreferences("journey", MODE_PRIVATE) }
     private var destination = "Dhaggi, Kamareddy, Telangana, India"
+    private var apiKey = ""
     private var alertMinutes = 20
     @Volatile private var destinationLat: Double? = null
     @Volatile private var destinationLon: Double? = null
@@ -40,13 +41,21 @@ class LocationTrackingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         destination = intent?.getStringExtra("destination")
             ?: prefs.getString("destination", "Dhaggi, Kamareddy, Telangana, India")!!
+        apiKey = intent?.getStringExtra("googleApiKey")
+            ?: prefs.getString("googleApiKey", "")!!
         alertMinutes = intent?.getIntExtra("alertMinutes", 20)
             ?: prefs.getInt("alertMinutes", 20)
 
         prefs.edit().putString("destination", destination)
+            .putString("googleApiKey", apiKey)
             .putInt("alertMinutes", alertMinutes).apply()
 
-        startForeground(1001, notification("Starting continuous GPS tracking…"))
+        startForeground(1001, notification("Starting GPS tracking…"))
+        if (apiKey.isBlank()) {
+            updateNotification("Enter a Google Routes API key in the app, then start again.")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             updateNotification("Location permission is required. Open the app and allow location.")
@@ -56,6 +65,7 @@ class LocationTrackingService : Service() {
 
         destinationLat = null
         destinationLon = null
+        lastRouteCall = 0L
         resolveDestination()
 
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000L)
@@ -66,7 +76,7 @@ class LocationTrackingService : Service() {
         callback = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 result.lastLocation?.let { location ->
-                    updateNotification("GPS tracking active • Accuracy ±${location.accuracy.roundToInt()} m")
+                    updateNotification("Google Maps traffic-aware tracking • GPS ±${location.accuracy.roundToInt()} m")
                     updateEta(location)
                 }
             }
@@ -79,20 +89,18 @@ class LocationTrackingService : Service() {
         thread {
             var conn: HttpURLConnection? = null
             try {
-                val q = URLEncoder.encode(destination, "UTF-8")
+                val q = java.net.URLEncoder.encode(destination, "UTF-8")
                 conn = URL("https://nominatim.openstreetmap.org/search?q=$q&format=json&limit=1")
                     .openConnection() as HttpURLConnection
-                conn.setRequestProperty("User-Agent", "BusArrivalAlert/1.0 (personal Android app)")
+                conn.setRequestProperty("User-Agent", "BusArrivalAlert/1.1 (personal Android app)")
                 conn.connectTimeout = 12000
                 conn.readTimeout = 12000
                 val arr = org.json.JSONArray(conn.inputStream.bufferedReader().use { it.readText() })
                 if (arr.length() > 0) {
                     destinationLat = arr.getJSONObject(0).getString("lat").toDouble()
                     destinationLon = arr.getJSONObject(0).getString("lon").toDouble()
-                    updateNotification("Destination found • GPS tracking continues")
-                } else {
-                    updateNotification("Destination not found. Check the destination name.")
-                }
+                    updateNotification("Destination found • Google traffic-aware route ready")
+                } else updateNotification("Destination not found. Check the destination name.")
             } catch (_: Exception) {
                 updateNotification("Could not find destination. Check internet connection.")
             } finally {
@@ -112,19 +120,37 @@ class LocationTrackingService : Service() {
         thread {
             var conn: HttpURLConnection? = null
             try {
-                val routeUrl = "https://router.project-osrm.org/route/v1/driving/${location.longitude},${location.latitude};$lon,$lat?overview=false"
-                conn = URL(routeUrl).openConnection() as HttpURLConnection
-                conn.connectTimeout = 12000
-                conn.readTimeout = 12000
-                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                val body = JSONObject().apply {
+                    put("origin", JSONObject().put("location", JSONObject().put("latLng",
+                        JSONObject().put("latitude", location.latitude).put("longitude", location.longitude))))
+                    put("destination", JSONObject().put("location", JSONObject().put("latLng",
+                        JSONObject().put("latitude", lat).put("longitude", lon))))
+                    put("travelMode", "DRIVE")
+                    put("routingPreference", "TRAFFIC_AWARE")
+                    put("departureTime", Instant.now().toString())
+                }
+                conn = URL("https://routes.googleapis.com/directions/v2:computeRoutes")
+                    .openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("X-Goog-Api-Key", apiKey)
+                conn.setRequestProperty("X-Goog-FieldMask", "routes.duration,routes.staticDuration")
+                conn.connectTimeout = 15000
+                conn.readTimeout = 15000
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+
+                val response = if (conn.responseCode in 200..299) conn.inputStream
+                    else conn.errorStream ?: throw IllegalStateException("Google Routes API HTTP ${conn.responseCode}")
+                val json = JSONObject(response.bufferedReader().use { it.readText() })
                 val routes = json.optJSONArray("routes")
                 if (routes == null || routes.length() == 0) {
-                    updateNotification("GPS tracking active • Route estimate unavailable")
+                    updateNotification("Google Maps route unavailable. Check destination and API settings.")
                     return@thread
                 }
-
-                val minutes = (routes.getJSONObject(0).getDouble("duration") / 60.0).roundToInt()
-                updateNotification("GPS active • Estimated road time to destination: $minutes min")
+                val duration = routes.getJSONObject(0).getString("duration").removeSuffix("s").toDouble()
+                val minutes = (duration / 60.0).roundToInt()
+                updateNotification("Google traffic-aware estimate • $minutes min to destination")
 
                 val alertKey = "alerted_${destination.lowercase()}_${alertMinutes}"
                 if (minutes <= alertMinutes && !prefs.getBoolean(alertKey, false)) {
@@ -140,8 +166,8 @@ class LocationTrackingService : Service() {
                             .build()
                     )
                 }
-            } catch (_: Exception) {
-                updateNotification("GPS tracking active • Route estimate temporarily unavailable")
+            } catch (e: Exception) {
+                updateNotification("Google route error • Check API key, billing, Routes API and internet.")
             } finally {
                 conn?.disconnect()
                 routeRequestRunning = false
